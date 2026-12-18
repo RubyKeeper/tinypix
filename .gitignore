@@ -1,0 +1,4 @@
+build/
+tinypix
+*.tar.gz
+*.zip

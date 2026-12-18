@@ -1,0 +1,4 @@
+# Fontconfig keeps one-time global caches (font sets, patterns) for the
+# lifetime of the process. Suppress only that library: broader rules
+# (e.g. libglib) would also hide leaks of g_malloc/g_strdup in our code.
+leak:libfontconfig.so

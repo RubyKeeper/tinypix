@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Иконки вшиваются в бинарник (TinyPix остаётся одним файлом).
+     GtkApplication с id org.tinypix.editor сам добавляет
+     /org/tinypix/editor/icons в путь поиска иконок как часть темы hicolor,
+     поэтому иконка из системной темы с тем же именем имеет приоритет. -->
+<gresources>
+  <gresource prefix="/org/tinypix/editor">
+    <file>icons/scalable/actions/image-crop-symbolic.svg</file>
+    <file>icons/scalable/actions/tinypix-resize-symbolic.svg</file>
+    <file>icons/scalable/apps/org.tinypix.editor.svg</file>
+  </gresource>
+</gresources>
