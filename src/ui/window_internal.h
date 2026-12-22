@@ -60,6 +60,26 @@ struct WindowUi {
     GtkWidget *draw_width_spin;
     GtkWidget *draw_fill_btn;
 
+    GtkWidget *btn_layer;
+    GtkWidget *layer_revealer;
+    GtkWidget *layer_combo;
+    GtkWidget *btn_layer_vis;
+    GtkWidget *btn_layer_up;
+    GtkWidget *btn_layer_down;
+    GtkWidget *btn_layer_merge;
+    GtkWidget *btn_layer_del;
+    GtkWidget *btn_layer_crop;
+    GtkWidget *btn_layer_crop_apply;
+    GtkWidget *btn_layer_crop_cancel;
+    GtkWidget *btn_layer_resize;
+    GtkWidget *btn_layer_rot_l;
+    GtkWidget *btn_layer_rot_r;
+    GtkWidget *btn_layer_flip_h;
+    GtkWidget *btn_layer_flip_v;
+    GtkWidget *btn_layer_color;
+    GtkWidget *layer_opacity_scale;
+    GtkWidget *layer_info_label;
+
     GtkWidget *canvas_overlay;
     GtkWidget *floating_toolbar;
     GtkWidget *floating_tools_box;
@@ -67,6 +87,7 @@ struct WindowUi {
     GtkWidget *float_crop_btn;
     GtkWidget *float_text_btn;
     GtkWidget *float_draw_btn;
+    GtkWidget *float_layer_btn;
     GtkWidget *float_color_btn;
 
     /* Состояние перетаскивания плавающей панели */
@@ -86,7 +107,12 @@ void window_set_tool(AppState *state, ToolMode mode);
 void window_rotate_image(AppState *state, bool clockwise);
 void window_resize_image(AppState *state);
 void window_color_adjust(AppState *state);
+void window_color_adjust_layer(AppState *state);
 void window_apply_crop(AppState *state);
+void window_apply_layer_crop(AppState *state);
+void window_paste_as_layer(AppState *state);
+void window_add_layer_from_file(AppState *state);
+void window_add_layer_from_path(AppState *state, const char *filepath);
 
 /* Сохранение и подтверждение несохранённых правок (save_dialog.c) */
 bool save_dialog_run_as(AppState *state);
@@ -97,6 +123,12 @@ bool save_dialog_confirm_unsaved(AppState *state);
 GtkWidget *text_bar_create(AppState *state);
 void       text_bar_sync_ui(AppState *state);
 void       text_bar_delete_active(AppState *state);
+
+/* Контекстная панель слоёв-изображений (layer_bar.c) */
+GtkWidget *layer_bar_create(AppState *state);
+void       layer_bar_sync_ui(AppState *state);
+void       layer_bar_delete_active(AppState *state);
+void       layer_bar_resize_active(AppState *state);
 
 /* Контекстные панели обрезки и рисования (tool_bars.c) */
 GtkWidget *crop_bar_create(AppState *state);

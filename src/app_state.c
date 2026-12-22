@@ -12,6 +12,8 @@ typedef struct {
     cairo_surface_t *image;        /* ссылка, а не копия пикселей */
     TextLayer       *layers;
     int              layer_count;
+    ImageLayer      *img_layers;
+    int              img_layer_count;
     uint64_t         rev;
 } Snapshot;
 
@@ -37,6 +39,12 @@ static void snapshot_free(gpointer data) {
         text_layer_free_data(&s->layers[i]);
     }
     g_free(s->layers);
+    for (int i = 0; i < s->img_layer_count; i++) {
+        if (s->img_layers[i].surface) {
+            cairo_surface_destroy(s->img_layers[i].surface);
+        }
+    }
+    g_free(s->img_layers);
     g_free(s);
 }
 
@@ -49,6 +57,16 @@ static Snapshot *snapshot_take(const AppState *state) {
         s->layers = g_new(TextLayer, (gsize)s->layer_count);
         for (int i = 0; i < s->layer_count; i++) {
             s->layers[i] = text_layer_copy(&state->layers[i]);
+        }
+    }
+    s->img_layer_count = state->img_layer_count;
+    if (s->img_layer_count > 0) {
+        s->img_layers = g_new(ImageLayer, (gsize)s->img_layer_count);
+        for (int i = 0; i < s->img_layer_count; i++) {
+            s->img_layers[i] = state->img_layers[i];
+            if (s->img_layers[i].surface) {
+                cairo_surface_reference(s->img_layers[i].surface);
+            }
         }
     }
     return s;
@@ -68,9 +86,21 @@ static void snapshot_restore(AppState *state, Snapshot *s) {
     }
     state->layer_count = s->layer_count;
     s->layer_count = 0;
+
+    int prev_active_img = state->active_img_layer;
+    app_state_clear_img_layers(state);
+    for (int i = 0; i < s->img_layer_count; i++) {
+        state->img_layers[i] = s->img_layers[i]; /* ссылки переходят во владение state */
+    }
+    state->img_layer_count = s->img_layer_count;
+    s->img_layer_count = 0;
+
     snapshot_free(s);
 
     state->active_layer = MIN(prev_active, state->layer_count - 1);
+    state->active_img_layer = MIN(prev_active_img, state->img_layer_count - 1);
+    state->layer_crop_mode = false;
+    state->preview_layer_idx = -1;
     app_state_sync_modified(state);
 }
 
@@ -87,6 +117,8 @@ AppState *app_state_new(void) {
     state->tool = TOOL_VIEW;
     state->current_cursor = GDK_LEFT_PTR;
     state->active_layer = -1;
+    state->active_img_layer = -1;
+    state->preview_layer_idx = -1;
     state->rev = 1;
     state->clean_rev = 1;
     state->next_rev = 1;
@@ -103,6 +135,7 @@ AppState *app_state_new(void) {
 void app_state_free(AppState *state) {
     if (!state) return;
     app_state_clear_layers(state);
+    app_state_clear_img_layers(state);
     /* История первой: она держит ссылки на поверхности */
     history_free(state->history);
     if (state->checker_pattern) cairo_pattern_destroy(state->checker_pattern);
@@ -132,6 +165,7 @@ void app_state_set_image(AppState *state, cairo_surface_t *new_img, const char *
         cairo_surface_destroy(state->preview_image);
         state->preview_image = NULL;
     }
+    state->preview_layer_idx = -1;
     if (state->draw_overlay) {
         cairo_surface_destroy(state->draw_overlay);
         state->draw_overlay = NULL;
@@ -147,6 +181,7 @@ void app_state_set_image(AppState *state, cairo_surface_t *new_img, const char *
         state->filepath = g_strdup(path);
         history_clear(state->history);
         app_state_clear_layers(state);
+        app_state_clear_img_layers(state);
         state->rev = ++state->next_rev;
         app_state_mark_clean(state);
         state->fit_to_window = true;
@@ -161,6 +196,7 @@ void app_state_set_new_image(AppState *state, cairo_surface_t *new_img) {
     state->filepath = NULL;
     history_clear(state->history);
     app_state_clear_layers(state);
+    app_state_clear_img_layers(state);
     app_state_set_image(state, new_img, NULL);
     state->rev = ++state->next_rev;
     state->clean_rev = 0; /* Безымянное/новое изображение не сохранено */
@@ -188,13 +224,15 @@ void app_state_checkpoint(AppState *state) {
 
 void app_state_checkpoint_edit(AppState *state, EditKind kind) {
     if (!state) return;
+    bool is_img_edit = (kind == EDIT_LAYER_OPACITY || kind == EDIT_LAYER_NUDGE);
+    int cur_layer = is_img_edit ? state->active_img_layer : state->active_layer;
     if (kind != EDIT_NONE && state->last_edit == kind &&
-        state->last_edit_layer == state->active_layer) {
+        state->last_edit_layer == cur_layer) {
         return;   /* продолжение той же правки — шаг уже записан */
     }
     app_state_checkpoint(state);
     state->last_edit = kind;
-    state->last_edit_layer = state->active_layer;
+    state->last_edit_layer = cur_layer;
 }
 
 bool app_state_undo(AppState *state) {
@@ -394,6 +432,227 @@ void text_layer_render(cairo_t *cr, const TextLayer *l, bool show_placeholder, d
     g_object_unref(layout);
 }
 
+/* --- Слои-изображения --- */
+
+int app_state_add_img_layer(AppState *state, cairo_surface_t *surface) {
+    if (!state || !state->image || !surface || state->img_layer_count >= MAX_IMAGE_LAYERS) {
+        return -1;
+    }
+    int sw = cairo_image_surface_get_width(surface);
+    int sh = cairo_image_surface_get_height(surface);
+    if (sw <= 0 || sh <= 0) {
+        return -1;
+    }
+
+    app_state_checkpoint(state);
+
+    int cw = cairo_image_surface_get_width(state->image);
+    int ch = cairo_image_surface_get_height(state->image);
+    double dw = (double)sw;
+    double dh = (double)sh;
+
+    /* Если накладываемая картинка крупнее холста — мягко вписываем в 85% холста,
+     * сохраняя исходное разрешение поверхности для качественного ресайза. */
+    if (dw > cw * 0.85 || dh > ch * 0.85) {
+        double scale = fmin((cw * 0.85) / dw, (ch * 0.85) / dh);
+        dw = fmax(1.0, round(dw * scale));
+        dh = fmax(1.0, round(dh * scale));
+    }
+
+    int idx = state->img_layer_count++;
+    ImageLayer *l = &state->img_layers[idx];
+    l->surface = surface;
+    l->width = dw;
+    l->height = dh;
+    l->x = floor(((double)cw - dw) / 2.0);
+    l->y = floor(((double)ch - dh) / 2.0);
+    l->opacity = 1.0;
+    l->visible = true;
+
+    state->active_img_layer = idx;
+    state->layer_crop_mode = false;
+    app_state_break_edit(state);
+    return idx;
+}
+
+void app_state_remove_img_layer(AppState *state, int idx) {
+    if (!state || idx < 0 || idx >= state->img_layer_count) {
+        return;
+    }
+
+    if (state->img_layers[idx].surface) {
+        cairo_surface_destroy(state->img_layers[idx].surface);
+    }
+
+    for (int i = idx + 1; i < state->img_layer_count; i++) {
+        state->img_layers[i - 1] = state->img_layers[i];
+    }
+    state->img_layer_count--;
+
+    if (state->active_img_layer > idx) {
+        state->active_img_layer--;
+    } else if (state->active_img_layer >= state->img_layer_count) {
+        state->active_img_layer = state->img_layer_count - 1;
+    }
+    state->layer_crop_mode = false;
+    state->layer_dragging = false;
+    app_state_break_edit(state);
+}
+
+void app_state_clear_img_layers(AppState *state) {
+    if (!state) return;
+    for (int i = 0; i < state->img_layer_count; i++) {
+        if (state->img_layers[i].surface) {
+            cairo_surface_destroy(state->img_layers[i].surface);
+            state->img_layers[i].surface = NULL;
+        }
+    }
+    state->img_layer_count = 0;
+    state->active_img_layer = -1;
+    state->layer_crop_mode = false;
+    state->layer_dragging = false;
+    state->layer_drag_moved = false;
+}
+
+bool app_state_move_img_layer(AppState *state, int idx, int delta) {
+    if (!state || idx < 0 || idx >= state->img_layer_count) return false;
+    int target = idx + delta;
+    if (target < 0 || target >= state->img_layer_count || target == idx) return false;
+
+    app_state_checkpoint(state);
+    ImageLayer tmp = state->img_layers[idx];
+    state->img_layers[idx] = state->img_layers[target];
+    state->img_layers[target] = tmp;
+    if (state->active_img_layer == idx) state->active_img_layer = target;
+    else if (state->active_img_layer == target) state->active_img_layer = idx;
+    return true;
+}
+
+void image_layer_render(cairo_t *cr, const ImageLayer *l,
+                        cairo_surface_t *override_surf, bool pixel_nearest) {
+    if (!cr || !l || !l->visible || l->opacity <= 0.0) return;
+    cairo_surface_t *surf = override_surf ? override_surf : l->surface;
+    if (!surf || l->width <= 0.0 || l->height <= 0.0) return;
+
+    int sw = cairo_image_surface_get_width(surf);
+    int sh = cairo_image_surface_get_height(surf);
+    if (sw <= 0 || sh <= 0) return;
+
+    cairo_save(cr);
+    cairo_rectangle(cr, l->x, l->y, l->width, l->height);
+    cairo_clip(cr);
+
+    cairo_translate(cr, l->x, l->y);
+    cairo_scale(cr, l->width / (double)sw, l->height / (double)sh);
+    cairo_set_source_surface(cr, surf, 0, 0);
+    cairo_pattern_t *pat = cairo_get_source(cr);
+    cairo_pattern_set_extend(pat, CAIRO_EXTEND_PAD);
+    cairo_pattern_set_filter(pat, pixel_nearest ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_BILINEAR);
+
+    if (l->opacity >= 1.0 - 1e-6) {
+        cairo_paint(cr);
+    } else {
+        cairo_paint_with_alpha(cr, l->opacity);
+    }
+    cairo_restore(cr);
+}
+
+bool app_state_crop_img_layer(AppState *state, int idx,
+                              double crop_x, double crop_y,
+                              double crop_w, double crop_h) {
+    if (!state || idx < 0 || idx >= state->img_layer_count) return false;
+    ImageLayer *l = &state->img_layers[idx];
+    if (!l->surface || l->width <= 0.0 || l->height <= 0.0) return false;
+
+    double x0 = fmax(l->x, crop_x);
+    double y0 = fmax(l->y, crop_y);
+    double x1 = fmin(l->x + l->width, crop_x + crop_w);
+    double y1 = fmin(l->y + l->height, crop_y + crop_h);
+    if (x1 - x0 < 1.0 || y1 - y0 < 1.0) return false;
+
+    int sw = cairo_image_surface_get_width(l->surface);
+    int sh = cairo_image_surface_get_height(l->surface);
+    double sx = (double)sw / l->width;
+    double sy = (double)sh / l->height;
+
+    int src_x0 = CLAMP((int)lround((x0 - l->x) * sx), 0, sw - 1);
+    int src_y0 = CLAMP((int)lround((y0 - l->y) * sy), 0, sh - 1);
+    int src_x1 = CLAMP((int)lround((x1 - l->x) * sx), src_x0 + 1, sw);
+    int src_y1 = CLAMP((int)lround((y1 - l->y) * sy), src_y0 + 1, sh);
+    int src_w = src_x1 - src_x0;
+    int src_h = src_y1 - src_y0;
+
+    cairo_surface_t *cropped = image_ops_crop(l->surface, src_x0, src_y0, src_w, src_h);
+    if (!cropped) return false;
+
+    app_state_checkpoint(state);
+    cairo_surface_destroy(l->surface);
+    l->surface = cropped;
+    l->x += (double)src_x0 / sx;
+    l->y += (double)src_y0 / sy;
+    l->width = fmax(1.0, (double)src_w / sx);
+    l->height = fmax(1.0, (double)src_h / sy);
+    state->layer_crop_mode = false;
+    return true;
+}
+
+bool app_state_rotate_img_layer(AppState *state, int idx, bool clockwise) {
+    if (!state || idx < 0 || idx >= state->img_layer_count) return false;
+    ImageLayer *l = &state->img_layers[idx];
+    if (!l->surface) return false;
+
+    cairo_surface_t *rot = image_ops_rotate_90(l->surface, clockwise);
+    if (!rot) return false;
+
+    app_state_checkpoint(state);
+    double cx = l->x + l->width / 2.0;
+    double cy = l->y + l->height / 2.0;
+    double new_w = l->height;
+    double new_h = l->width;
+
+    cairo_surface_destroy(l->surface);
+    l->surface = rot;
+    l->width = new_w;
+    l->height = new_h;
+    l->x = cx - new_w / 2.0;
+    l->y = cy - new_h / 2.0;
+    state->layer_crop_mode = false;
+    return true;
+}
+
+bool app_state_flip_img_layer(AppState *state, int idx, bool horizontal) {
+    if (!state || idx < 0 || idx >= state->img_layer_count) return false;
+    ImageLayer *l = &state->img_layers[idx];
+    if (!l->surface) return false;
+
+    cairo_surface_t *flipped = image_ops_flip(l->surface, horizontal);
+    if (!flipped) return false;
+
+    app_state_checkpoint(state);
+    cairo_surface_destroy(l->surface);
+    l->surface = flipped;
+    return true;
+}
+
+bool app_state_merge_img_layer(AppState *state, int idx) {
+    if (!state || !state->image || idx < 0 || idx >= state->img_layer_count) return false;
+    ImageLayer *l = &state->img_layers[idx];
+    if (!l->visible) return false;
+
+    cairo_surface_t *merged = image_ops_clone(state->image);
+    if (!merged) return false;
+
+    cairo_t *cr = cairo_create(merged);
+    image_layer_render(cr, l, NULL, false);
+    cairo_destroy(cr);
+
+    app_state_checkpoint(state);
+    cairo_surface_destroy(state->image);
+    state->image = merged;
+    app_state_remove_img_layer(state, idx);
+    return true;
+}
+
 cairo_surface_t *app_state_flatten(const AppState *state) {
     if (!state || !state->image) return NULL;
 
@@ -410,6 +669,10 @@ cairo_surface_t *app_state_flatten(const AppState *state) {
     cairo_set_source_surface(cr, state->image, 0, 0);
     cairo_paint(cr);
 
+    for (int i = 0; i < state->img_layer_count; i++) {
+        image_layer_render(cr, &state->img_layers[i], NULL, false);
+    }
+
     for (int i = 0; i < state->layer_count; i++) {
         text_layer_render(cr, &state->layers[i], false, NULL, NULL);
     }
@@ -422,6 +685,10 @@ cairo_surface_t *app_state_flatten(const AppState *state) {
 
 void app_state_layers_crop(AppState *state, int x, int y) {
     if (!state) return;
+    for (int i = 0; i < state->img_layer_count; i++) {
+        state->img_layers[i].x -= x;
+        state->img_layers[i].y -= y;
+    }
     for (int i = 0; i < state->layer_count; i++) {
         state->layers[i].x -= x;
         state->layers[i].y -= y;
@@ -430,6 +697,13 @@ void app_state_layers_crop(AppState *state, int x, int y) {
 
 void app_state_layers_scale(AppState *state, double sx, double sy) {
     if (!state) return;
+    for (int i = 0; i < state->img_layer_count; i++) {
+        ImageLayer *l = &state->img_layers[i];
+        l->x *= sx;
+        l->y *= sy;
+        l->width = fmax(1.0, l->width * sx);
+        l->height = fmax(1.0, l->height * sy);
+    }
     /* При непропорциональном ресайзе шрифт масштабируем по среднему геометрическому */
     double fscale = sqrt(sx * sy);
     for (int i = 0; i < state->layer_count; i++) {
@@ -442,6 +716,24 @@ void app_state_layers_scale(AppState *state, double sx, double sy) {
 
 void app_state_layers_rotate_90(AppState *state, bool clockwise, int old_w, int old_h) {
     if (!state) return;
+    for (int i = 0; i < state->img_layer_count; i++) {
+        ImageLayer *l = &state->img_layers[i];
+        cairo_surface_t *rot = l->surface ? image_ops_rotate_90(l->surface, clockwise) : NULL;
+        double cx = l->x + l->width / 2.0;
+        double cy = l->y + l->height / 2.0;
+        double ncx = clockwise ? old_h - cy : cy;
+        double ncy = clockwise ? cx : old_w - cx;
+        if (rot) {
+            cairo_surface_destroy(l->surface);
+            l->surface = rot;
+            double new_w = l->height;
+            double new_h = l->width;
+            l->width = new_w;
+            l->height = new_h;
+        }
+        l->x = ncx - l->width / 2.0;
+        l->y = ncy - l->height / 2.0;
+    }
     for (int i = 0; i < state->layer_count; i++) {
         TextLayer *l = &state->layers[i];
         double bw, bh;
@@ -460,6 +752,19 @@ void app_state_layers_rotate_90(AppState *state, bool clockwise, int old_w, int 
 
 void app_state_layers_flip(AppState *state, bool horizontal, int w, int h) {
     if (!state) return;
+    for (int i = 0; i < state->img_layer_count; i++) {
+        ImageLayer *l = &state->img_layers[i];
+        cairo_surface_t *flipped = l->surface ? image_ops_flip(l->surface, horizontal) : NULL;
+        if (flipped) {
+            cairo_surface_destroy(l->surface);
+            l->surface = flipped;
+        }
+        if (horizontal) {
+            l->x = w - (l->x + l->width);
+        } else {
+            l->y = h - (l->y + l->height);
+        }
+    }
     for (int i = 0; i < state->layer_count; i++) {
         TextLayer *l = &state->layers[i];
         double bw, bh;

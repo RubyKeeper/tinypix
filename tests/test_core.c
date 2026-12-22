@@ -553,6 +553,136 @@ static void test_app_state(void) {
     printf("[OK] test_app_state\n");
 }
 
+static void test_image_layers(void) {
+    AppState *st = app_state_new();
+    assert(st != NULL);
+
+    /* Base white canvas 100x80 */
+    cairo_surface_t *bg = image_ops_create_solid(100, 80, (GdkRGBA){1.0, 1.0, 1.0, 1.0});
+    app_state_set_image(st, bg, "/tmp/base.png");
+    assert(!st->modified);
+
+    /* Add red 20x10 layer (fits without scaling, centered at (40, 35)) */
+    cairo_surface_t *red = image_ops_create_solid(20, 10, (GdkRGBA){1.0, 0.0, 0.0, 1.0});
+    set_pixel(red, 15, 5, 0xff00ff00u); /* green marker in right half for crop/merge check */
+    int i0 = app_state_add_img_layer(st, red);
+    assert(i0 == 0);
+    assert(st->img_layer_count == 1 && st->active_img_layer == 0);
+    assert(st->modified);
+    assert(fabs(st->img_layers[0].x - 40.0) < 1e-6);
+    assert(fabs(st->img_layers[0].y - 35.0) < 1e-6);
+    assert(fabs(st->img_layers[0].width - 20.0) < 1e-6);
+    assert(fabs(st->img_layers[0].height - 10.0) < 1e-6);
+
+    /* Oversized layer auto-fits into 85% of canvas while keeping full surface */
+    cairo_surface_t *big = image_ops_create_solid(400, 200, (GdkRGBA){0.0, 0.0, 1.0, 1.0});
+    int i1 = app_state_add_img_layer(st, big);
+    assert(i1 == 1);
+    assert(cairo_image_surface_get_width(st->img_layers[1].surface) == 400);
+    assert(st->img_layers[1].width <= 85.0 + 1e-6);
+    assert(st->img_layers[1].height <= 68.0 + 1e-6);
+
+    /* Z-order swap & flatten check: select red (0) and move it above blue (1) */
+    st->active_img_layer = 0;
+    assert(app_state_move_img_layer(st, 0, 1));
+    assert(st->active_img_layer == 1);
+    cairo_surface_t *flat = app_state_flatten(st);
+    assert(flat != NULL);
+    /* Center pixel (45, 40) is covered by top red layer */
+    assert(get_pixel(flat, 45, 40) == 0xffff0000u);
+    /* Corner pixel (2, 2) stays white background */
+    assert(get_pixel(flat, 2, 2) == 0xffffffffu);
+    cairo_surface_destroy(flat);
+
+    /* Hiding top layer reveals blue underneath and prevents merging */
+    st->img_layers[1].visible = false;
+    assert(!app_state_merge_img_layer(st, 1));
+    assert(st->img_layer_count == 2);
+    flat = app_state_flatten(st);
+    assert(get_pixel(flat, 45, 40) == 0xff0000ffu);
+    cairo_surface_destroy(flat);
+    st->img_layers[1].visible = true;
+
+    /* Opacity & nudge coalescing undo */
+    app_state_checkpoint_edit(st, EDIT_LAYER_OPACITY);
+    st->img_layers[1].opacity = 0.7;
+    app_state_checkpoint_edit(st, EDIT_LAYER_OPACITY);
+    st->img_layers[1].opacity = 0.5;
+    assert(app_state_undo(st));
+    assert(fabs(st->img_layers[1].opacity - 1.0) < 1e-6);
+    assert(app_state_redo(st));
+    assert(fabs(st->img_layers[1].opacity - 0.5) < 1e-6);
+    st->img_layers[1].opacity = 1.0;
+
+    double before_nudge_x = st->img_layers[1].x;
+    app_state_checkpoint_edit(st, EDIT_LAYER_NUDGE);
+    st->img_layers[1].x += 1.0;
+    app_state_checkpoint_edit(st, EDIT_LAYER_NUDGE);
+    st->img_layers[1].x += 1.0;
+    assert(app_state_undo(st));
+    assert(fabs(st->img_layers[1].x - before_nudge_x) < 1e-6);
+
+    /* Crop layer: crop right half of red layer (x=50..60, y=35..45) */
+    assert(app_state_crop_img_layer(st, 1, 50.0, 35.0, 10.0, 10.0));
+    assert(cairo_image_surface_get_width(st->img_layers[1].surface) == 10);
+    assert(cairo_image_surface_get_height(st->img_layers[1].surface) == 10);
+    assert(fabs(st->img_layers[1].x - 50.0) < 1e-6);
+    assert(fabs(st->img_layers[1].width - 10.0) < 1e-6);
+    assert(get_pixel(st->img_layers[1].surface, 5, 5) == 0xff00ff00u);
+
+    /* Rotate & flip layer */
+    assert(app_state_rotate_img_layer(st, 0, true));
+    assert(cairo_image_surface_get_width(st->img_layers[0].surface) == 200);
+    assert(cairo_image_surface_get_height(st->img_layers[0].surface) == 400);
+    assert(app_state_flip_img_layer(st, 0, true));
+
+    /* Merge active layer into background & undo */
+    assert(app_state_merge_img_layer(st, 1));
+    assert(st->img_layer_count == 1);
+    assert(get_pixel(st->image, 55, 40) == 0xff00ff00u);
+    assert(app_state_undo(st));
+    assert(st->img_layer_count == 2);
+    assert(get_pixel(st->image, 55, 40) == 0xffffffffu);
+
+    /* Canvas transforms update image layers too */
+    double rx = st->img_layers[1].x;
+    double ry = st->img_layers[1].y;
+    app_state_layers_crop(st, 5, 10);
+    assert(fabs(st->img_layers[1].x - (rx - 5.0)) < 1e-6);
+    assert(fabs(st->img_layers[1].y - (ry - 10.0)) < 1e-6);
+
+    app_state_layers_scale(st, 2.0, 2.0);
+    assert(fabs(st->img_layers[1].width - 20.0) < 1e-6);
+    assert(fabs(st->img_layers[1].height - 20.0) < 1e-6);
+
+    double px = st->img_layers[1].x;
+    double py = st->img_layers[1].y;
+    app_state_layers_rotate_90(st, true, 200, 160);
+    app_state_layers_rotate_90(st, false, 160, 200);
+    assert(fabs(st->img_layers[1].x - px) < 1e-6);
+    assert(fabs(st->img_layers[1].y - py) < 1e-6);
+
+    app_state_layers_flip(st, true, 200, 160);
+    app_state_layers_flip(st, true, 200, 160);
+    app_state_layers_flip(st, false, 200, 160);
+    app_state_layers_flip(st, false, 200, 160);
+    assert(fabs(st->img_layers[1].x - px) < 1e-6);
+    assert(fabs(st->img_layers[1].y - py) < 1e-6);
+
+    /* MAX_IMAGE_LAYERS limit & ownership safety when full */
+    app_state_clear_img_layers(st);
+    for (int i = 0; i < MAX_IMAGE_LAYERS; i++) {
+        cairo_surface_t *tmp = image_ops_create_solid(4, 4, (GdkRGBA){1, 0, 0, 1});
+        assert(app_state_add_img_layer(st, tmp) == i);
+    }
+    cairo_surface_t *extra = image_ops_create_solid(4, 4, (GdkRGBA){0, 1, 0, 1});
+    assert(app_state_add_img_layer(st, extra) == -1);
+    cairo_surface_destroy(extra);
+
+    app_state_free(st);
+    printf("[OK] test_image_layers\n");
+}
+
 static void test_recent(const char *tmpdir, const char *cfgdir) {
     /* Reading before any save must not create config dir */
     char *tinypix_cfg = g_build_filename(cfgdir, "tinypix", NULL);
@@ -656,6 +786,7 @@ int main(void) {
     test_image_ops();
     test_image_io(tmpdir);
     test_app_state();
+    test_image_layers();
     test_recent(tmpdir, cfgdir);
     test_crop_geom();
     test_fonts(tmpdir);

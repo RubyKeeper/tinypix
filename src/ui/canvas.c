@@ -8,12 +8,17 @@
 #define CROP_HANDLE_HIT_PX 9.0
 #define CROP_HANDLE_SIZE   8.0
 
+static void screen_to_image_raw(const AppState *state, double sx, double sy, double *ix, double *iy) {
+    *ix = (sx - state->offset_x) / state->zoom;
+    *iy = (sy - state->offset_y) / state->zoom;
+}
+
 static void screen_to_image(const AppState *state, double sx, double sy, double *ix, double *iy) {
     int img_w = cairo_image_surface_get_width(state->image);
     int img_h = cairo_image_surface_get_height(state->image);
 
-    double x = (sx - state->offset_x) / state->zoom;
-    double y = (sy - state->offset_y) / state->zoom;
+    double x, y;
+    screen_to_image_raw(state, sx, sy, &x, &y);
 
     *ix = CLAMP(x, 0.0, (double)img_w);
     *iy = CLAMP(y, 0.0, (double)img_h);
@@ -36,10 +41,11 @@ void canvas_update_cursor(AppState *state, GdkCursorType cursor_type) {
 static GdkCursorType default_cursor_for_tool(const AppState *state) {
     if (state->space_down || state->panning) return GDK_FLEUR;
     switch (state->tool) {
-        case TOOL_CROP: return GDK_CROSSHAIR;
-        case TOOL_TEXT: return GDK_FLEUR;
-        case TOOL_DRAW: return GDK_CROSSHAIR;
-        default:        return GDK_LEFT_PTR;
+        case TOOL_CROP:  return GDK_CROSSHAIR;
+        case TOOL_TEXT:  return GDK_FLEUR;
+        case TOOL_DRAW:  return GDK_CROSSHAIR;
+        case TOOL_LAYER: return state->layer_crop_mode ? GDK_CROSSHAIR : GDK_LEFT_PTR;
+        default:         return GDK_LEFT_PTR;
     }
 }
 
@@ -58,15 +64,17 @@ static double crop_target_aspect(const AppState *state) {
     }
 }
 
-static CropDragMode crop_hit_test(const AppState *state, double sx, double sy) {
-    if (!state->crop.active || state->crop.width < 2.0 || state->crop.height < 2.0) {
+static CropDragMode rect_hit_test(const AppState *state,
+                                  double rx, double ry, double rw, double rh,
+                                  double sx, double sy) {
+    if (rw < 2.0 || rh < 2.0) {
         return CROP_DRAG_NEW;
     }
 
-    double x0 = state->offset_x + state->crop.x * state->zoom;
-    double y0 = state->offset_y + state->crop.y * state->zoom;
-    double x2 = x0 + state->crop.width * state->zoom;
-    double y2 = y0 + state->crop.height * state->zoom;
+    double x0 = state->offset_x + rx * state->zoom;
+    double y0 = state->offset_y + ry * state->zoom;
+    double x2 = x0 + rw * state->zoom;
+    double y2 = y0 + rh * state->zoom;
     double x1 = (x0 + x2) / 2.0;
     double y1 = (y0 + y2) / 2.0;
 
@@ -95,6 +103,14 @@ static CropDragMode crop_hit_test(const AppState *state, double sx, double sy) {
         return CROP_DRAG_MOVE;
     }
     return CROP_DRAG_NEW;
+}
+
+static CropDragMode crop_hit_test(const AppState *state, double sx, double sy) {
+    if (!state->crop.active) {
+        return CROP_DRAG_NEW;
+    }
+    return rect_hit_test(state, state->crop.x, state->crop.y,
+                         state->crop.width, state->crop.height, sx, sy);
 }
 
 static GdkCursorType cursor_for_crop_mode(CropDragMode mode) {
@@ -172,6 +188,126 @@ static void update_crop_drag(AppState *state, double ix, double iy) {
                            &c->x, &c->y, &c->width, &c->height);
 }
 
+/* Обрезка активного слоя-изображения (ограничена границами самого слоя) */
+static void update_layer_crop_drag(AppState *state, double ix, double iy) {
+    if (state->active_img_layer < 0 || state->active_img_layer >= state->img_layer_count) return;
+    const ImageLayer *l = &state->img_layers[state->active_img_layer];
+    CropRect *c = &state->crop;
+
+    double lx0 = l->x, ly0 = l->y;
+    double lx1 = l->x + l->width, ly1 = l->y + l->height;
+    ix = CLAMP(ix, lx0, lx1);
+    iy = CLAMP(iy, ly0, ly1);
+
+    if (c->drag_mode == CROP_DRAG_NEW) {
+        double x0 = fmin(c->start_x, ix);
+        double y0 = fmin(c->start_y, iy);
+        double x1 = fmax(c->start_x, ix);
+        double y1 = fmax(c->start_y, iy);
+        c->x = x0;
+        c->y = y0;
+        c->width = x1 - x0;
+        c->height = y1 - y0;
+        return;
+    }
+
+    if (c->drag_mode == CROP_DRAG_MOVE) {
+        double nx = c->orig_x + (ix - c->start_x);
+        double ny = c->orig_y + (iy - c->start_y);
+        c->x = CLAMP(nx, lx0, fmax(lx0, lx1 - c->orig_w));
+        c->y = CLAMP(ny, ly0, fmax(ly0, ly1 - c->orig_h));
+        c->width = c->orig_w;
+        c->height = c->orig_h;
+        return;
+    }
+
+    double x0 = c->orig_x, y0 = c->orig_y;
+    double x1 = c->orig_x + c->orig_w, y1 = c->orig_y + c->orig_h;
+    switch (c->drag_mode) {
+        case CROP_DRAG_NW: x0 = fmin(ix, x1 - 2.0); y0 = fmin(iy, y1 - 2.0); break;
+        case CROP_DRAG_NE: x1 = fmax(ix, x0 + 2.0); y0 = fmin(iy, y1 - 2.0); break;
+        case CROP_DRAG_SW: x0 = fmin(ix, x1 - 2.0); y1 = fmax(iy, y0 + 2.0); break;
+        case CROP_DRAG_SE: x1 = fmax(ix, x0 + 2.0); y1 = fmax(iy, y0 + 2.0); break;
+        case CROP_DRAG_N:  y0 = fmin(iy, y1 - 2.0); break;
+        case CROP_DRAG_S:  y1 = fmax(iy, y0 + 2.0); break;
+        case CROP_DRAG_W:  x0 = fmin(ix, x1 - 2.0); break;
+        case CROP_DRAG_E:  x1 = fmax(ix, x0 + 2.0); break;
+        default: break;
+    }
+    c->x = CLAMP(x0, lx0, lx1);
+    c->y = CLAMP(y0, ly0, ly1);
+    c->width = fmax(1.0, CLAMP(x1, lx0, lx1) - c->x);
+    c->height = fmax(1.0, CLAMP(y1, ly0, ly1) - c->y);
+}
+
+/* Перемещение и изменение размера активного слоя-изображения за 8 ручек */
+static void update_layer_transform_drag(AppState *state, double ix, double iy, bool free_aspect) {
+    if (state->active_img_layer < 0 || state->active_img_layer >= state->img_layer_count) return;
+    ImageLayer *l = &state->img_layers[state->active_img_layer];
+
+    if (state->layer_drag_mode == CROP_DRAG_MOVE) {
+        l->x = state->layer_orig_x + (ix - state->layer_drag_start_x);
+        l->y = state->layer_orig_y + (iy - state->layer_drag_start_y);
+        return;
+    }
+
+    double x0 = state->layer_orig_x;
+    double y0 = state->layer_orig_y;
+    double x1 = state->layer_orig_x + state->layer_orig_w;
+    double y1 = state->layer_orig_y + state->layer_orig_h;
+    double orig_w = fmax(1.0, state->layer_orig_w);
+    double orig_h = fmax(1.0, state->layer_orig_h);
+    double min_w = fmin(8.0, orig_w);
+    double min_h = fmin(8.0, orig_h);
+
+    bool is_corner = (state->layer_drag_mode == CROP_DRAG_NW ||
+                      state->layer_drag_mode == CROP_DRAG_NE ||
+                      state->layer_drag_mode == CROP_DRAG_SW ||
+                      state->layer_drag_mode == CROP_DRAG_SE);
+
+    if (is_corner && !free_aspect) {
+        int dir_x = (state->layer_drag_mode == CROP_DRAG_NW || state->layer_drag_mode == CROP_DRAG_SW) ? -1 : 1;
+        int dir_y = (state->layer_drag_mode == CROP_DRAG_NW || state->layer_drag_mode == CROP_DRAG_NE) ? -1 : 1;
+        double anchor_x = (dir_x < 0) ? x1 : x0;
+        double anchor_y = (dir_y < 0) ? y1 : y0;
+
+        double raw_w = fmax(1.0, (dir_x < 0) ? (anchor_x - ix) : (ix - anchor_x));
+        double raw_h = fmax(1.0, (dir_y < 0) ? (anchor_y - iy) : (iy - anchor_y));
+
+        /* Сохраняем пропорции без «скачка» на вытянутых/мелких слоях */
+        double min_max_side = fmin(8.0, fmax(orig_w, orig_h));
+        double min_scale = fmax(1.0 / orig_w, 1.0 / orig_h);
+        min_scale = fmax(min_scale, min_max_side / fmax(orig_w, orig_h));
+
+        double scale = fmax(raw_w / orig_w, raw_h / orig_h);
+        if (scale < min_scale) scale = min_scale;
+
+        double nw = orig_w * scale;
+        double nh = orig_h * scale;
+        l->width = nw;
+        l->height = nh;
+        l->x = (dir_x < 0) ? (anchor_x - nw) : anchor_x;
+        l->y = (dir_y < 0) ? (anchor_y - nh) : anchor_y;
+        return;
+    }
+
+    switch (state->layer_drag_mode) {
+        case CROP_DRAG_NW: x0 = fmin(ix, x1 - min_w); y0 = fmin(iy, y1 - min_h); break;
+        case CROP_DRAG_NE: x1 = fmax(ix, x0 + min_w); y0 = fmin(iy, y1 - min_h); break;
+        case CROP_DRAG_SW: x0 = fmin(ix, x1 - min_w); y1 = fmax(iy, y0 + min_h); break;
+        case CROP_DRAG_SE: x1 = fmax(ix, x0 + min_w); y1 = fmax(iy, y0 + min_h); break;
+        case CROP_DRAG_N:  y0 = fmin(iy, y1 - min_h); break;
+        case CROP_DRAG_S:  y1 = fmax(iy, y0 + min_h); break;
+        case CROP_DRAG_W:  x0 = fmin(ix, x1 - min_w); break;
+        case CROP_DRAG_E:  x1 = fmax(ix, x0 + min_w); break;
+        default: break;
+    }
+    l->x = x0;
+    l->y = y0;
+    l->width = fmax(min_w, x1 - x0);
+    l->height = fmax(min_h, y1 - y0);
+}
+
 /* --- Рисование на холсте --- */
 
 static cairo_pattern_t *get_checkerboard_pattern(AppState *state) {
@@ -215,6 +351,122 @@ static void draw_checkerboard(cairo_t *cr, AppState *state, double x, double y, 
     cairo_set_source(cr, pat);
     cairo_fill(cr);
     cairo_restore(cr);
+}
+
+static void draw_image_layers(cairo_t *cr, const AppState *state, double draw_w, double draw_h) {
+    if (state->img_layer_count == 0) return;
+
+    /* Сами слои обрезаем по границам холста — точно как при сохранении (flatten) */
+    cairo_save(cr);
+    cairo_rectangle(cr, state->offset_x, state->offset_y, draw_w, draw_h);
+    cairo_clip(cr);
+    cairo_translate(cr, state->offset_x, state->offset_y);
+    cairo_scale(cr, state->zoom, state->zoom);
+
+    for (int i = 0; i < state->img_layer_count; i++) {
+        cairo_surface_t *ov = (state->preview_image && state->preview_layer_idx == i)
+            ? state->preview_image : NULL;
+        bool nearest = (!ov && state->zoom > 2.0);
+        image_layer_render(cr, &state->img_layers[i], ov, nearest);
+    }
+    cairo_restore(cr);
+
+    /* Рамка и ручки активного видимого слоя (рисуем без клипа, чтобы удобно хватать даже у края) */
+    if (state->tool == TOOL_LAYER &&
+        state->active_img_layer >= 0 && state->active_img_layer < state->img_layer_count &&
+        state->img_layers[state->active_img_layer].visible) {
+        const ImageLayer *l = &state->img_layers[state->active_img_layer];
+        double rx = state->offset_x + l->x * state->zoom;
+        double ry = state->offset_y + l->y * state->zoom;
+        double rw = l->width * state->zoom;
+        double rh = l->height * state->zoom;
+
+        if (state->layer_crop_mode) {
+            /* Режим обрезки слоя: затемняем отрезаемую часть самого слоя */
+            if (state->crop.active && state->crop.width >= 1.0 && state->crop.height >= 1.0) {
+                double cx = state->offset_x + state->crop.x * state->zoom;
+                double cy = state->offset_y + state->crop.y * state->zoom;
+                double cw = state->crop.width * state->zoom;
+                double ch = state->crop.height * state->zoom;
+
+                cairo_save(cr);
+                cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+                cairo_rectangle(cr, rx, ry, rw, rh);
+                cairo_rectangle(cr, cx, cy, cw, ch);
+                cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.6);
+                cairo_fill(cr);
+                cairo_restore(cr);
+
+                cairo_save(cr);
+                cairo_set_line_width(cr, 1.5);
+                cairo_set_source_rgb(cr, 1.0, 0.85, 0.2);
+                cairo_rectangle(cr, cx + 0.5, cy + 0.5, cw, ch);
+                cairo_stroke(cr);
+
+                const double dashes[] = { 5.0, 5.0 };
+                cairo_set_dash(cr, dashes, 2, 0.0);
+                cairo_set_source_rgb(cr, 0.1, 0.1, 0.1);
+                cairo_rectangle(cr, cx + 0.5, cy + 0.5, cw, ch);
+                cairo_stroke(cr);
+
+                cairo_set_dash(cr, NULL, 0, 0.0);
+                double hs = CROP_HANDLE_SIZE;
+                double xs[3] = { cx, cx + cw / 2.0, cx + cw };
+                double ys[3] = { cy, cy + ch / 2.0, cy + ch };
+                for (int gy = 0; gy < 3; gy++) {
+                    for (int gx = 0; gx < 3; gx++) {
+                        if (gx == 1 && gy == 1) continue;
+                        cairo_rectangle(cr, xs[gx] - hs / 2.0, ys[gy] - hs / 2.0, hs, hs);
+                        cairo_set_source_rgb(cr, 1.0, 0.9, 0.35);
+                        cairo_fill_preserve(cr);
+                        cairo_set_line_width(cr, 1.2);
+                        cairo_set_source_rgb(cr, 0.12, 0.12, 0.14);
+                        cairo_stroke(cr);
+                    }
+                }
+                cairo_restore(cr);
+            } else {
+                cairo_save(cr);
+                cairo_set_line_width(cr, 1.5);
+                const double dashes[] = { 5.0, 4.0 };
+                cairo_set_dash(cr, dashes, 2, 0.0);
+                cairo_set_source_rgba(cr, 1.0, 0.85, 0.2, 0.9);
+                cairo_rectangle(cr, rx + 0.5, ry + 0.5, rw, rh);
+                cairo_stroke(cr);
+                cairo_restore(cr);
+            }
+        } else {
+            /* Обычный режим выбора/трансформации слоя */
+            cairo_save(cr);
+            cairo_set_line_width(cr, 1.5);
+            cairo_set_source_rgba(cr, 0.25, 0.65, 1.0, 0.95);
+            cairo_rectangle(cr, rx + 0.5, ry + 0.5, rw, rh);
+            cairo_stroke(cr);
+
+            const double dashes[] = { 5.0, 5.0 };
+            cairo_set_dash(cr, dashes, 2, 0.0);
+            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.9);
+            cairo_rectangle(cr, rx + 0.5, ry + 0.5, rw, rh);
+            cairo_stroke(cr);
+
+            cairo_set_dash(cr, NULL, 0, 0.0);
+            double hs = CROP_HANDLE_SIZE;
+            double xs[3] = { rx, rx + rw / 2.0, rx + rw };
+            double ys[3] = { ry, ry + rh / 2.0, ry + rh };
+            for (int gy = 0; gy < 3; gy++) {
+                for (int gx = 0; gx < 3; gx++) {
+                    if (gx == 1 && gy == 1) continue;
+                    cairo_rectangle(cr, xs[gx] - hs / 2.0, ys[gy] - hs / 2.0, hs, hs);
+                    cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+                    cairo_fill_preserve(cr);
+                    cairo_set_line_width(cr, 1.3);
+                    cairo_set_source_rgb(cr, 0.15, 0.5, 0.95);
+                    cairo_stroke(cr);
+                }
+            }
+            cairo_restore(cr);
+        }
+    }
 }
 
 static void draw_text_layers(cairo_t *cr, AppState *state) {
@@ -417,7 +669,8 @@ static gboolean on_canvas_draw(GtkWidget *widget, cairo_t *cr, gpointer user_dat
         return FALSE;
     }
 
-    cairo_surface_t *disp = state->preview_image ? state->preview_image : state->image;
+    cairo_surface_t *disp = (state->preview_image && state->preview_layer_idx < 0)
+        ? state->preview_image : state->image;
     int img_w = cairo_image_surface_get_width(state->image);
     int img_h = cairo_image_surface_get_height(state->image);
     int disp_w = cairo_image_surface_get_width(disp);
@@ -446,6 +699,7 @@ static gboolean on_canvas_draw(GtkWidget *widget, cairo_t *cr, gpointer user_dat
     cairo_restore(cr);
 
     draw_annotation_preview(cr, state);
+    draw_image_layers(cr, state, draw_w, draw_h);
     draw_text_layers(cr, state);
 
     if (state->tool == TOOL_CROP && state->crop.active &&
@@ -627,6 +881,100 @@ static gboolean on_button_press(GtkWidget *widget, GdkEventButton *ev, gpointer 
         return TRUE;
     }
 
+    if (state->tool == TOOL_LAYER) {
+        double rix, riy;
+        screen_to_image_raw(state, ev->x, ev->y, &rix, &riy);
+
+        if (state->layer_crop_mode &&
+            state->active_img_layer >= 0 && state->active_img_layer < state->img_layer_count) {
+            const ImageLayer *l = &state->img_layers[state->active_img_layer];
+            double clx = CLAMP(rix, l->x, l->x + l->width);
+            double cly = CLAMP(riy, l->y, l->y + l->height);
+
+            CropDragMode mode = crop_hit_test(state, ev->x, ev->y);
+            state->crop.drag_mode = mode;
+            state->crop.start_x = clx;
+            state->crop.start_y = cly;
+            state->crop.dragging = true;
+
+            if (mode == CROP_DRAG_NEW) {
+                state->crop.x = clx;
+                state->crop.y = cly;
+                state->crop.width = 0.0;
+                state->crop.height = 0.0;
+                state->crop.active = true;
+            } else {
+                state->crop.orig_x = state->crop.x;
+                state->crop.orig_y = state->crop.y;
+                state->crop.orig_w = state->crop.width;
+                state->crop.orig_h = state->crop.height;
+            }
+
+            canvas_update_cursor(state, cursor_for_crop_mode(mode));
+            gtk_widget_queue_draw(widget);
+            layer_bar_sync_ui(state);
+            return TRUE;
+        }
+
+        /* 1. Проверяем попадание в ручки активного видимого слоя */
+        if (state->active_img_layer >= 0 && state->active_img_layer < state->img_layer_count &&
+            state->img_layers[state->active_img_layer].visible) {
+            ImageLayer *al = &state->img_layers[state->active_img_layer];
+            CropDragMode hmode = rect_hit_test(state, al->x, al->y, al->width, al->height, ev->x, ev->y);
+            if (hmode != CROP_DRAG_NEW && hmode != CROP_DRAG_MOVE) {
+                state->layer_dragging = true;
+                state->layer_drag_moved = false;
+                state->layer_drag_mode = hmode;
+                state->layer_drag_start_x = rix;
+                state->layer_drag_start_y = riy;
+                state->layer_orig_x = al->x;
+                state->layer_orig_y = al->y;
+                state->layer_orig_w = al->width;
+                state->layer_orig_h = al->height;
+                app_state_break_edit(state);
+                canvas_update_cursor(state, cursor_for_crop_mode(hmode));
+                gtk_widget_queue_draw(widget);
+                return TRUE;
+            }
+        }
+
+        /* 2. Иначе ищем верхний видимый слой под курсором */
+        int hit = -1;
+        for (int i = state->img_layer_count - 1; i >= 0; i--) {
+            const ImageLayer *l = &state->img_layers[i];
+            if (!l->visible) continue;
+            if (rix >= l->x && rix <= l->x + l->width &&
+                riy >= l->y && riy <= l->y + l->height) {
+                hit = i;
+                break;
+            }
+        }
+
+        state->active_img_layer = hit;
+        app_state_break_edit(state);
+        state->layer_drag_moved = false;
+        if (hit >= 0) {
+            ImageLayer *l = &state->img_layers[hit];
+            state->layer_dragging = true;
+            state->layer_drag_mode = CROP_DRAG_MOVE;
+            state->layer_drag_start_x = rix;
+            state->layer_drag_start_y = riy;
+            state->layer_orig_x = l->x;
+            state->layer_orig_y = l->y;
+            state->layer_orig_w = l->width;
+            state->layer_orig_h = l->height;
+            canvas_update_cursor(state, GDK_FLEUR);
+        } else {
+            state->layer_dragging = false;
+            state->layer_drag_mode = CROP_DRAG_NONE;
+            canvas_update_cursor(state, GDK_LEFT_PTR);
+        }
+
+        layer_bar_sync_ui(state);
+        gtk_widget_queue_draw(widget);
+        return TRUE;
+    }
+
     return FALSE;
 }
 
@@ -688,6 +1036,59 @@ static gboolean on_motion_notify(GtkWidget *widget, GdkEventMotion *ev, gpointer
         return TRUE;
     }
 
+    if (state->tool == TOOL_LAYER) {
+        double rix, riy;
+        screen_to_image_raw(state, ev->x, ev->y, &rix, &riy);
+
+        if (state->layer_crop_mode) {
+            if (state->crop.dragging) {
+                update_layer_crop_drag(state, rix, riy);
+                gtk_widget_queue_draw(widget);
+                layer_bar_sync_ui(state);
+                return TRUE;
+            }
+            CropDragMode hover = crop_hit_test(state, ev->x, ev->y);
+            canvas_update_cursor(state, cursor_for_crop_mode(hover));
+            return FALSE;
+        }
+
+        if (state->layer_dragging &&
+            state->active_img_layer >= 0 && state->active_img_layer < state->img_layer_count) {
+            if (!state->layer_drag_moved) {
+                app_state_checkpoint(state);
+                window_update_ui(state);
+                state->layer_drag_moved = true;
+            }
+            bool free_aspect = (ev->state & GDK_SHIFT_MASK) != 0;
+            update_layer_transform_drag(state, rix, riy, free_aspect);
+            gtk_widget_queue_draw(widget);
+            layer_bar_sync_ui(state);
+            return TRUE;
+        }
+
+        /* Подсказка курсором при наведении на ручки или слои */
+        if (state->active_img_layer >= 0 && state->active_img_layer < state->img_layer_count &&
+            state->img_layers[state->active_img_layer].visible) {
+            const ImageLayer *al = &state->img_layers[state->active_img_layer];
+            CropDragMode hover = rect_hit_test(state, al->x, al->y, al->width, al->height, ev->x, ev->y);
+            if (hover != CROP_DRAG_NEW) {
+                canvas_update_cursor(state, cursor_for_crop_mode(hover));
+                return FALSE;
+            }
+        }
+        bool over_any = false;
+        for (int i = state->img_layer_count - 1; i >= 0; i--) {
+            const ImageLayer *l = &state->img_layers[i];
+            if (l->visible && rix >= l->x && rix <= l->x + l->width &&
+                riy >= l->y && riy <= l->y + l->height) {
+                over_any = true;
+                break;
+            }
+        }
+        canvas_update_cursor(state, over_any ? GDK_FLEUR : GDK_LEFT_PTR);
+        return FALSE;
+    }
+
     return FALSE;
 }
 
@@ -729,6 +1130,27 @@ static gboolean on_button_release(GtkWidget *widget, GdkEventButton *ev, gpointe
         state->text_dragging = false;
         window_update_ui(state);
         return TRUE;
+    }
+
+    if (state->tool == TOOL_LAYER) {
+        if (state->layer_crop_mode && state->crop.dragging) {
+            state->crop.dragging = false;
+            state->crop.drag_mode = CROP_DRAG_NONE;
+            if (state->crop.width < 2.0 || state->crop.height < 2.0) {
+                state->crop.active = false;
+            }
+            gtk_widget_queue_draw(widget);
+            layer_bar_sync_ui(state);
+            return TRUE;
+        }
+        if (state->layer_dragging) {
+            state->layer_dragging = false;
+            state->layer_drag_mode = CROP_DRAG_NONE;
+            canvas_update_cursor(state, default_cursor_for_tool(state));
+            layer_bar_sync_ui(state);
+            window_update_ui(state);
+            return TRUE;
+        }
     }
 
     return FALSE;

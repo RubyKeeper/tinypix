@@ -39,6 +39,7 @@ int main(int argc, char **argv) {
     fonts_load_portable();
 
     AppState *state = app_state_new();
+    if (!state) return 1;
     GtkApplication *app = gtk_application_new("org.tinypix.editor", G_APPLICATION_HANDLES_OPEN);
 
     g_signal_connect(app, "startup", G_CALLBACK(on_startup), state);

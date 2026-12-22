@@ -107,6 +107,12 @@ static void on_floating_draw_toggled(GtkToggleButton *btn, gpointer user_data) {
     window_set_tool(state, gtk_toggle_button_get_active(btn) ? TOOL_DRAW : TOOL_VIEW);
 }
 
+static void on_floating_layer_toggled(GtkToggleButton *btn, gpointer user_data) {
+    AppState *state = (AppState *)user_data;
+    if (state->ui_updating) return;
+    window_set_tool(state, gtk_toggle_button_get_active(btn) ? TOOL_LAYER : TOOL_VIEW);
+}
+
 static void on_float_rotate_left(GtkWidget *w, gpointer user_data) {
     (void)w;
     window_rotate_image((AppState *)user_data, false);
@@ -195,15 +201,17 @@ GtkWidget *floating_toolbar_create(AppState *state) {
 
     ui->floating_tools_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
 
-    ui->float_crop_btn = make_tool_toggle("image-crop-symbolic", "Обрезать (C)", G_CALLBACK(on_floating_crop_toggled), state);
-    ui->float_text_btn = make_tool_toggle("insert-text-symbolic", "Добавить текст (T)", G_CALLBACK(on_floating_text_toggled), state);
-    ui->float_draw_btn = make_tool_toggle("document-edit-symbolic", "Рисование и аннотации (B)", G_CALLBACK(on_floating_draw_toggled), state);
+    ui->float_crop_btn  = make_tool_toggle("image-crop-symbolic",   "Обрезать (C)",              G_CALLBACK(on_floating_crop_toggled),  state);
+    ui->float_text_btn  = make_tool_toggle("insert-text-symbolic",  "Добавить текст (T)",        G_CALLBACK(on_floating_text_toggled),  state);
+    ui->float_draw_btn  = make_tool_toggle("document-edit-symbolic","Рисование и аннотации (B)", G_CALLBACK(on_floating_draw_toggled),  state);
+    ui->float_layer_btn = make_tool_toggle("insert-image-symbolic", "Слои-изображения (L)",      G_CALLBACK(on_floating_layer_toggled), state);
 
     gtk_box_pack_start(GTK_BOX(ui->floating_tools_box), make_tool_btn("object-rotate-left-symbolic",  "Повернуть влево ([)",  G_CALLBACK(on_float_rotate_left),  state), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(ui->floating_tools_box), make_tool_btn("object-rotate-right-symbolic", "Повернуть вправо (])", G_CALLBACK(on_float_rotate_right), state), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(ui->floating_tools_box), ui->float_crop_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(ui->floating_tools_box), make_tool_btn("tinypix-resize-symbolic",      "Изменить размер (R)",  G_CALLBACK(on_float_resize),       state), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(ui->floating_tools_box), make_tool_btn("preferences-color-symbolic",   "Цветокоррекция (A)",   G_CALLBACK(on_float_color_adjust), state), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(ui->floating_tools_box), ui->float_layer_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(ui->floating_tools_box), ui->float_text_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(ui->floating_tools_box), ui->float_draw_btn, FALSE, FALSE, 0);
 

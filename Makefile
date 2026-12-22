@@ -34,7 +34,13 @@ DEPS        := $(OBJS:.o=.d)
 #   make dist VERSION=1.0.1
 DIST_NAME   = tinypix-v$(VERSION)-linux-x86_64
 
-.PHONY: all debug clean run dist test
+PREFIX     ?= /usr/local
+BINDIR      = $(PREFIX)/bin
+DATADIR     = $(PREFIX)/share
+DESKTOPDIR  = $(DATADIR)/applications
+ICONDIR     = $(DATADIR)/icons/hicolor/scalable/apps
+
+.PHONY: all debug clean run install uninstall install-user uninstall-user dist test
 
 all: $(TARGET)
 
@@ -60,20 +66,37 @@ $(RES_O): $(RES_C)
 run: $(TARGET)
 	./$(TARGET)
 
+install: $(TARGET)
+	install -D -m 0755 $(TARGET) $(DESTDIR)$(BINDIR)/$(TARGET)
+	install -D -m 0644 tinypix.desktop $(DESTDIR)$(DESKTOPDIR)/tinypix.desktop
+	install -D -m 0644 $(DATA_DIR)/icons/scalable/apps/org.tinypix.editor.svg $(DESTDIR)$(ICONDIR)/org.tinypix.editor.svg
+
+uninstall:
+	rm -f $(DESTDIR)$(BINDIR)/$(TARGET)
+	rm -f $(DESTDIR)$(DESKTOPDIR)/tinypix.desktop
+	rm -f $(DESTDIR)$(ICONDIR)/org.tinypix.editor.svg
+
+install-user: $(TARGET)
+	./install.sh
+
+uninstall-user:
+	./uninstall.sh
+
 test:
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -std=c11 $(WARN_FLAGS) -I$(SRC_DIR) $(PKG_CFLAGS) -O1 -g -fsanitize=address,undefined tests/test_core.c $(CORE_SRCS) -o $(BUILD_DIR)/test_core $(PKG_LIBS) -fsanitize=address,undefined $(RPATH_FLAGS)
 	LSAN_OPTIONS=suppressions=tests/lsan.supp ./$(BUILD_DIR)/test_core
 
-# Портативный архив: бинарник + несистемные библиотеки в lib/ + скрипт регистрации + иконка для меню
+# Портативный архив: бинарник + скрипты установки/удаления + несистемные библиотеки в lib/ + иконка для меню
 dist: $(TARGET)
 	@test -n "$(VERSION)" || { echo "Укажите версию: make dist VERSION=1.0.1"; exit 1; }
 	@test ! -e $(DIST_NAME).tar.gz || { echo "$(DIST_NAME).tar.gz уже существует"; exit 1; }
 	rm -rf $(BUILD_DIR)/dist
 	mkdir -p $(BUILD_DIR)/dist/tinypix/fonts $(BUILD_DIR)/dist/tinypix/lib $(BUILD_DIR)/dist/tinypix/data/icons/scalable/apps
-	cp $(TARGET) register.sh README.md LICENSE $(BUILD_DIR)/dist/tinypix/
+	install -m 0755 $(TARGET) install.sh uninstall.sh register.sh $(BUILD_DIR)/dist/tinypix/
+	install -m 0644 tinypix.desktop README.md LICENSE $(BUILD_DIR)/dist/tinypix/
 	@if ls lib/*.so* >/dev/null 2>&1; then cp -P lib/*.so* $(BUILD_DIR)/dist/tinypix/lib/; fi
-	cp $(DATA_DIR)/icons/scalable/apps/org.tinypix.editor.svg $(BUILD_DIR)/dist/tinypix/data/icons/scalable/apps/
+	install -m 0644 $(DATA_DIR)/icons/scalable/apps/org.tinypix.editor.svg $(BUILD_DIR)/dist/tinypix/data/icons/scalable/apps/
 	tar -C $(BUILD_DIR)/dist -czf $(DIST_NAME).tar.gz tinypix
 	rm -rf $(BUILD_DIR)/dist
 

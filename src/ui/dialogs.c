@@ -79,8 +79,6 @@ bool dialogs_show_resize(GtkWindow *parent, int orig_w, int orig_h, int *out_w, 
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin_h), (double)orig_h);
     gtk_entry_set_activates_default(GTK_ENTRY(spin_w), TRUE);
     gtk_entry_set_activates_default(GTK_ENTRY(spin_h), TRUE);
-    gtk_entry_set_activates_default(GTK_ENTRY(spin_w), TRUE);
-    gtk_entry_set_activates_default(GTK_ENTRY(spin_h), TRUE);
 
     GtkWidget *check_ratio = gtk_check_button_new_with_label("Сохранять пропорции");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(check_ratio), TRUE);

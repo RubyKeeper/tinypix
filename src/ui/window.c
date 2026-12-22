@@ -65,11 +65,12 @@ static void update_info_popover(AppState *state) {
     }
 
     char *txt = g_strdup_printf(
-        "Путь: %s\nРазрешение: %d × %d px (%.2f Мп)\nФормат: %s\nАльфа-канал: %s\nРазмер на диске: %s\nСлоёв текста: %d",
+        "Путь: %s\nРазрешение: %d × %d px (%.2f Мп)\nФормат: %s\nАльфа-канал: %s\nРазмер на диске: %s\nСлоёв-изображений: %d\nСлоёв текста: %d",
         state->filepath ? state->filepath : "Безымянное",
         w, h, mp, fmt_str,
         alpha ? "да (прозрачность)" : "нет",
         size_str,
+        state->img_layer_count,
         state->layer_count
     );
     gtk_label_set_text(GTK_LABEL(ui->info_label), txt);
@@ -98,8 +99,9 @@ void window_update_ui(AppState *state) {
     if (state->image) {
         int w = cairo_image_surface_get_width(state->image);
         int h = cairo_image_surface_get_height(state->image);
-        char *status = g_strdup_printf("%d × %d px  |  %.0f%%  |  Слоёв текста: %d",
-                                       w, h, state->zoom * 100.0, state->layer_count);
+        char *status = g_strdup_printf("%d × %d px  |  %.0f%%  |  Слоёв: %d  |  Текст: %d",
+                                       w, h, state->zoom * 100.0,
+                                       state->img_layer_count, state->layer_count);
         gtk_label_set_text(GTK_LABEL(ui->status_label), status);
         g_free(status);
     } else {
@@ -126,6 +128,7 @@ void window_update_ui(AppState *state) {
     gtk_widget_set_sensitive(ui->btn_crop, has_img);
     gtk_widget_set_sensitive(ui->btn_text, has_img);
     gtk_widget_set_sensitive(ui->btn_draw, has_img);
+    gtk_widget_set_sensitive(ui->btn_layer, has_img);
     gtk_widget_set_sensitive(ui->btn_resize, has_img);
     gtk_widget_set_sensitive(ui->btn_canvas_size, has_img);
     gtk_widget_set_sensitive(ui->btn_color_adjust, has_img);
@@ -166,6 +169,10 @@ void window_set_tool(AppState *state, ToolMode mode) {
     state->crop.drag_mode = CROP_DRAG_NONE;
     state->text_dragging = false;
     state->draw_dragging = false;
+    state->layer_crop_mode = false;
+    state->layer_dragging = false;
+    state->layer_drag_moved = false;
+    state->layer_drag_mode = CROP_DRAG_NONE;
 
     if (mode == TOOL_TEXT && state->image) {
         if (state->layer_count == 0) {
@@ -179,12 +186,18 @@ void window_set_tool(AppState *state, ToolMode mode) {
         gtk_widget_grab_focus(ui->text_view);
     } else if (mode == TOOL_DRAW) {
         draw_bar_sync_ui(state);
+    } else if (mode == TOOL_LAYER) {
+        if (state->img_layer_count > 0 && state->active_img_layer < 0) {
+            state->active_img_layer = state->img_layer_count - 1;
+        }
+        layer_bar_sync_ui(state);
     }
 
     state->ui_updating = true;
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->btn_crop), mode == TOOL_CROP);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->btn_text), mode == TOOL_TEXT);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->btn_draw), mode == TOOL_DRAW);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->btn_layer), mode == TOOL_LAYER);
     if (ui->float_crop_btn) {
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->float_crop_btn), mode == TOOL_CROP);
     }
@@ -194,11 +207,15 @@ void window_set_tool(AppState *state, ToolMode mode) {
     if (ui->float_draw_btn) {
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->float_draw_btn), mode == TOOL_DRAW);
     }
+    if (ui->float_layer_btn) {
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->float_layer_btn), mode == TOOL_LAYER);
+    }
     state->ui_updating = false;
 
     gtk_revealer_set_reveal_child(GTK_REVEALER(ui->crop_revealer), mode == TOOL_CROP);
     gtk_revealer_set_reveal_child(GTK_REVEALER(ui->text_revealer), mode == TOOL_TEXT);
     gtk_revealer_set_reveal_child(GTK_REVEALER(ui->draw_revealer), mode == TOOL_DRAW);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(ui->layer_revealer), mode == TOOL_LAYER);
 
     GdkCursorType cur = GDK_LEFT_PTR;
     if (mode == TOOL_CROP || mode == TOOL_DRAW) cur = GDK_CROSSHAIR;
@@ -225,6 +242,7 @@ void window_open_file(AppState *state, const char *filepath) {
     canvas_fit_to_window(state);
     window_set_tool(state, TOOL_VIEW);
     text_bar_sync_ui(state);
+    layer_bar_sync_ui(state);
 }
 
 bool window_request_open(AppState *state, const char *filepath) {
@@ -255,6 +273,32 @@ static void on_new_clicked(GtkWidget *w, gpointer user_data) {
     canvas_fit_to_window(state);
     window_set_tool(state, TOOL_VIEW);
     text_bar_sync_ui(state);
+    layer_bar_sync_ui(state);
+}
+
+static GtkFileFilter *create_image_file_filter(void) {
+    GtkFileFilter *filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "Изображения (PNG, JPEG, WebP, BMP, GIF)");
+    gtk_file_filter_add_pixbuf_formats(filter);
+    gtk_file_filter_add_pattern(filter, "*.webp");
+    gtk_file_filter_add_pattern(filter, "*.WEBP");
+    return filter;
+}
+
+static cairo_surface_t *pixbuf_to_surface(GdkPixbuf *pixbuf) {
+    if (!pixbuf) return NULL;
+    int w = gdk_pixbuf_get_width(pixbuf);
+    int h = gdk_pixbuf_get_height(pixbuf);
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surf);
+        return NULL;
+    }
+    cairo_t *cr = cairo_create(surf);
+    gdk_cairo_set_source_pixbuf(cr, pixbuf, 0, 0);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    return surf;
 }
 
 static void on_open_clicked(GtkWidget *w, gpointer user_data) {
@@ -270,12 +314,7 @@ static void on_open_clicked(GtkWidget *w, gpointer user_data) {
         NULL
     );
 
-    GtkFileFilter *filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, "Изображения (PNG, JPEG, WebP, BMP, GIF)");
-    gtk_file_filter_add_pixbuf_formats(filter);
-    gtk_file_filter_add_pattern(filter, "*.webp");
-    gtk_file_filter_add_pattern(filter, "*.WEBP");
-    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), filter);
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), create_image_file_filter());
 
     char *chosen_path = NULL;
     if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
@@ -404,25 +443,112 @@ static void paste_from_clipboard(AppState *state) {
         return;
     }
 
-    int w = gdk_pixbuf_get_width(pixbuf);
-    int h = gdk_pixbuf_get_height(pixbuf);
-    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
-    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(surf);
-        g_object_unref(pixbuf);
+    cairo_surface_t *surf = pixbuf_to_surface(pixbuf);
+    g_object_unref(pixbuf);
+    if (!surf) {
         window_show_error(state, "Недостаточно памяти для вставки изображения");
         return;
     }
-    cairo_t *cr = cairo_create(surf);
-    gdk_cairo_set_source_pixbuf(cr, pixbuf, 0, 0);
-    cairo_paint(cr);
-    cairo_destroy(cr);
-    g_object_unref(pixbuf);
 
     app_state_set_new_image(state, surf);
     canvas_fit_to_window(state);
     window_set_tool(state, TOOL_VIEW);
     text_bar_sync_ui(state);
+    layer_bar_sync_ui(state);
+}
+
+void window_add_layer_from_path(AppState *state, const char *filepath) {
+    if (!state || !filepath) return;
+    if (!state->image) {
+        window_request_open(state, filepath);
+        return;
+    }
+
+    GError *err = NULL;
+    cairo_surface_t *img = image_io_load(filepath, &err);
+    if (!img) {
+        window_show_error(state, err ? err->message : "Не удалось открыть файл");
+        g_clear_error(&err);
+        return;
+    }
+
+    if (app_state_add_img_layer(state, img) < 0) {
+        cairo_surface_destroy(img);
+        gtk_label_set_text(GTK_LABEL(state->ui->status_label),
+                           "Достигнут лимит слоёв-изображений");
+        return;
+    }
+
+    if (state->tool != TOOL_LAYER) {
+        window_set_tool(state, TOOL_LAYER);
+    } else {
+        layer_bar_sync_ui(state);
+        gtk_widget_queue_draw(state->ui->canvas);
+        window_update_ui(state);
+    }
+}
+
+void window_add_layer_from_file(AppState *state) {
+    if (!state || !state->image) return;
+
+    GtkWidget *dlg = gtk_file_chooser_dialog_new(
+        "Добавить слой из файла",
+        GTK_WINDOW(state->ui->window),
+        GTK_FILE_CHOOSER_ACTION_OPEN,
+        "_Отмена", GTK_RESPONSE_CANCEL,
+        "_Добавить", GTK_RESPONSE_ACCEPT,
+        NULL
+    );
+
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), create_image_file_filter());
+
+    char *chosen_path = NULL;
+    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
+        chosen_path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
+    }
+    gtk_widget_destroy(dlg);
+
+    if (chosen_path) {
+        window_add_layer_from_path(state, chosen_path);
+        g_free(chosen_path);
+    }
+}
+
+void window_paste_as_layer(AppState *state) {
+    if (!state) return;
+    if (!state->image) {
+        paste_from_clipboard(state);
+        return;
+    }
+
+    GtkClipboard *cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    GdkPixbuf *pixbuf = gtk_clipboard_wait_for_image(cb);
+    if (!pixbuf) {
+        gtk_label_set_text(GTK_LABEL(state->ui->status_label), "В буфере обмена нет изображения");
+        return;
+    }
+
+    cairo_surface_t *surf = pixbuf_to_surface(pixbuf);
+    g_object_unref(pixbuf);
+    if (!surf) {
+        window_show_error(state, "Недостаточно памяти для вставки слоя");
+        return;
+    }
+
+    if (app_state_add_img_layer(state, surf) < 0) {
+        cairo_surface_destroy(surf);
+        gtk_label_set_text(GTK_LABEL(state->ui->status_label),
+                           "Достигнут лимит слоёв-изображений");
+        return;
+    }
+
+    if (state->tool != TOOL_LAYER) {
+        window_set_tool(state, TOOL_LAYER);
+    } else {
+        layer_bar_sync_ui(state);
+        gtk_widget_queue_draw(state->ui->canvas);
+        window_update_ui(state);
+    }
 }
 
 static void on_copy_clicked(GtkWidget *w, gpointer user_data) {
@@ -432,7 +558,7 @@ static void on_copy_clicked(GtkWidget *w, gpointer user_data) {
 
 static void on_paste_clicked(GtkWidget *w, gpointer user_data) {
     (void)w;
-    paste_from_clipboard((AppState *)user_data);
+    window_paste_as_layer((AppState *)user_data);
 }
 
 /* --- Undo / Redo и операции над изображением --- */
@@ -444,6 +570,11 @@ static void refresh_after_history(AppState *state) {
     state->draw_dragging = false;
     state->text_dragging = false;
     state->text_drag_moved = false;
+    state->layer_crop_mode = false;
+    state->layer_dragging = false;
+    state->layer_drag_moved = false;
+    state->layer_drag_mode = CROP_DRAG_NONE;
+    state->preview_layer_idx = -1;
     if (state->draw_overlay) {
         cairo_surface_destroy(state->draw_overlay);
         state->draw_overlay = NULL;
@@ -452,6 +583,7 @@ static void refresh_after_history(AppState *state) {
         canvas_fit_to_window(state);
     }
     text_bar_sync_ui(state);
+    layer_bar_sync_ui(state);
     gtk_widget_queue_draw(state->ui->canvas);
     window_update_ui(state);
 }
@@ -597,30 +729,28 @@ static void on_color_preview(const ColorAdjustParams *params, gpointer user_data
     gtk_widget_queue_draw(state->ui->canvas);
 }
 
-void window_color_adjust(AppState *state) {
-    if (!state->image) return;
+/* Общий диалог цветокоррекции с живым предпросмотром:
+ * layer_idx < 0 — фон (state->image), layer_idx >= 0 — слой img_layers[layer_idx]. */
+static void run_color_adjust_surface(AppState *state, cairo_surface_t *src, int layer_idx) {
+    if (!state || !src) return;
 
-    if (state->tool != TOOL_VIEW) {
-        window_set_tool(state, TOOL_VIEW);
-    }
-
-    /* Для больших фото строим уменьшенный исходник предпросмотра (до 1280px),
-     * чтобы ползунки работали плавно без фризов главного потока */
-    int img_w = cairo_image_surface_get_width(state->image);
-    int img_h = cairo_image_surface_get_height(state->image);
-    cairo_surface_t *preview_src = state->image;
+    int w = cairo_image_surface_get_width(src);
+    int h = cairo_image_surface_get_height(src);
+    cairo_surface_t *preview_src = src;
     bool full_res = true;
     const int max_preview_dim = 1280;
-    if ((int64_t)img_w * (int64_t)img_h > (int64_t)max_preview_dim * max_preview_dim) {
-        double scale = (double)max_preview_dim / (double)MAX(img_w, img_h);
-        int pw = MAX(1, (int)lround(img_w * scale));
-        int ph = MAX(1, (int)lround(img_h * scale));
-        cairo_surface_t *scaled = image_ops_resize(state->image, pw, ph);
+    if ((int64_t)w * (int64_t)h > (int64_t)max_preview_dim * max_preview_dim) {
+        double scale = (double)max_preview_dim / (double)MAX(w, h);
+        int pw = MAX(1, (int)lround(w * scale));
+        int ph = MAX(1, (int)lround(h * scale));
+        cairo_surface_t *scaled = image_ops_resize(src, pw, ph);
         if (scaled) {
             preview_src = scaled;
             full_res = false;
         }
     }
+
+    state->preview_layer_idx = layer_idx;
 
     ColorPreviewCtx pctx = {
         .state = state,
@@ -645,7 +775,6 @@ void window_color_adjust(AppState *state) {
             cairo_surface_t *result = NULL;
             if (pctx.valid && pctx.full_res && state->preview_image &&
                 color_params_equal(&pctx.params, &params)) {
-                /* Переиспользуем уже посчитанный полноразмерный предпросмотр */
                 result = state->preview_image;
                 state->preview_image = NULL;
             } else {
@@ -653,9 +782,21 @@ void window_color_adjust(AppState *state) {
                     cairo_surface_destroy(state->preview_image);
                     state->preview_image = NULL;
                 }
-                result = image_ops_color_adjust(state->image, &params);
+                result = image_ops_color_adjust(src, &params);
             }
-            apply_transform(state, result);
+
+            if (layer_idx < 0) {
+                apply_transform(state, result);
+            } else if (result) {
+                ImageLayer *l = &state->img_layers[layer_idx];
+                app_state_checkpoint(state);
+                cairo_surface_destroy(l->surface);
+                l->surface = result;
+                window_update_ui(state);
+            } else {
+                gtk_label_set_text(GTK_LABEL(state->ui->status_label),
+                                   "Недостаточно памяти: операция не выполнена");
+            }
         }
     }
 
@@ -663,7 +804,51 @@ void window_color_adjust(AppState *state) {
         cairo_surface_destroy(state->preview_image);
         state->preview_image = NULL;
     }
+    state->preview_layer_idx = -1;
     gtk_widget_queue_draw(state->ui->canvas);
+}
+
+void window_color_adjust(AppState *state) {
+    if (!state || !state->image) return;
+    if (state->tool != TOOL_VIEW) {
+        window_set_tool(state, TOOL_VIEW);
+    }
+    run_color_adjust_surface(state, state->image, -1);
+}
+
+void window_color_adjust_layer(AppState *state) {
+    if (!state || !state->image ||
+        state->active_img_layer < 0 || state->active_img_layer >= state->img_layer_count) {
+        return;
+    }
+    ImageLayer *l = &state->img_layers[state->active_img_layer];
+    if (!l->surface || !l->visible) return;
+    run_color_adjust_surface(state, l->surface, state->active_img_layer);
+}
+
+void window_apply_layer_crop(AppState *state) {
+    if (!state || !state->image || state->tool != TOOL_LAYER ||
+        !state->layer_crop_mode || !state->crop.active ||
+        state->active_img_layer < 0 || state->active_img_layer >= state->img_layer_count) {
+        return;
+    }
+
+    bool ok = app_state_crop_img_layer(state, state->active_img_layer,
+                                       state->crop.x, state->crop.y,
+                                       state->crop.width, state->crop.height);
+    state->crop.active = false;
+    state->crop.dragging = false;
+    state->crop.drag_mode = CROP_DRAG_NONE;
+    state->layer_crop_mode = false;
+    canvas_update_cursor(state, GDK_LEFT_PTR);
+
+    if (!ok) {
+        gtk_label_set_text(GTK_LABEL(state->ui->status_label),
+                           "Не удалось обрезать слой");
+    }
+    layer_bar_sync_ui(state);
+    gtk_widget_queue_draw(state->ui->canvas);
+    window_update_ui(state);
 }
 
 void window_apply_crop(AppState *state) {
@@ -734,6 +919,12 @@ static void on_draw_toggled(GtkToggleButton *btn, gpointer user_data) {
     window_set_tool(state, gtk_toggle_button_get_active(btn) ? TOOL_DRAW : TOOL_VIEW);
 }
 
+static void on_layer_toggled(GtkToggleButton *btn, gpointer user_data) {
+    AppState *state = (AppState *)user_data;
+    if (state->ui_updating) return;
+    window_set_tool(state, gtk_toggle_button_get_active(btn) ? TOOL_LAYER : TOOL_VIEW);
+}
+
 static void on_toggle_tools_toggled(GtkToggleButton *btn, gpointer user_data) {
     AppState *state = (AppState *)user_data;
     gboolean visible = gtk_toggle_button_get_active(btn);
@@ -775,9 +966,19 @@ static void on_drag_data_received(
 
     gchar **uris = gtk_selection_data_get_uris(data);
     if (uris && uris[0]) {
-        gchar *path = g_filename_from_uri(uris[0], NULL, NULL);
-        if (path) {
-            ok = window_request_open(state, path);
+        for (int i = 0; uris[i] != NULL; i++) {
+            gchar *path = g_filename_from_uri(uris[i], NULL, NULL);
+            if (!path) continue;
+            if (state->image) {
+                window_add_layer_from_path(state, path);
+                ok = TRUE;
+            } else {
+                ok = window_request_open(state, path);
+                if (!ok) {
+                    g_free(path);
+                    break;
+                }
+            }
             g_free(path);
         }
         g_strfreev(uris);
@@ -895,7 +1096,11 @@ static gboolean on_key_press(GtkWidget *widget, GdkEventKey *ev, gpointer user_d
                 copy_to_clipboard(state);
                 return TRUE;
             case GDK_KEY_v: case GDK_KEY_V:
-                paste_from_clipboard(state);
+                if (shift) {
+                    paste_from_clipboard(state);
+                } else {
+                    window_paste_as_layer(state);
+                }
                 return TRUE;
             case GDK_KEY_0:
                 canvas_fit_to_window(state);
@@ -917,7 +1122,12 @@ static gboolean on_key_press(GtkWidget *widget, GdkEventKey *ev, gpointer user_d
                 window_set_tool(state, state->tool == TOOL_CROP ? TOOL_VIEW : TOOL_CROP);
                 return TRUE;
             case GDK_KEY_r: case GDK_KEY_R:
-                window_resize_image(state);
+                if (state->tool == TOOL_LAYER && !state->layer_crop_mode &&
+                    state->active_img_layer >= 0 && state->active_img_layer < state->img_layer_count) {
+                    layer_bar_resize_active(state);
+                } else {
+                    window_resize_image(state);
+                }
                 return TRUE;
             case GDK_KEY_t: case GDK_KEY_T:
                 window_set_tool(state, state->tool == TOOL_TEXT ? TOOL_VIEW : TOOL_TEXT);
@@ -925,24 +1135,70 @@ static gboolean on_key_press(GtkWidget *widget, GdkEventKey *ev, gpointer user_d
             case GDK_KEY_b: case GDK_KEY_B:
                 window_set_tool(state, state->tool == TOOL_DRAW ? TOOL_VIEW : TOOL_DRAW);
                 return TRUE;
+            case GDK_KEY_l: case GDK_KEY_L:
+                window_set_tool(state, state->tool == TOOL_LAYER ? TOOL_VIEW : TOOL_LAYER);
+                return TRUE;
             case GDK_KEY_a: case GDK_KEY_A:
-                window_color_adjust(state);
+                if (state->tool == TOOL_LAYER && !state->layer_crop_mode &&
+                    state->active_img_layer >= 0 && state->active_img_layer < state->img_layer_count) {
+                    window_color_adjust_layer(state);
+                } else {
+                    window_color_adjust(state);
+                }
                 return TRUE;
             case GDK_KEY_bracketleft:
-                window_rotate_image(state, false);
+                if (state->tool == TOOL_LAYER && !state->layer_crop_mode &&
+                    state->active_img_layer >= 0 && state->active_img_layer < state->img_layer_count) {
+                    if (app_state_rotate_img_layer(state, state->active_img_layer, false)) {
+                        layer_bar_sync_ui(state);
+                        gtk_widget_queue_draw(ui->canvas);
+                        window_update_ui(state);
+                    }
+                } else {
+                    window_rotate_image(state, false);
+                }
                 return TRUE;
             case GDK_KEY_bracketright:
-                window_rotate_image(state, true);
+                if (state->tool == TOOL_LAYER && !state->layer_crop_mode &&
+                    state->active_img_layer >= 0 && state->active_img_layer < state->img_layer_count) {
+                    if (app_state_rotate_img_layer(state, state->active_img_layer, true)) {
+                        layer_bar_sync_ui(state);
+                        gtk_widget_queue_draw(ui->canvas);
+                        window_update_ui(state);
+                    }
+                } else {
+                    window_rotate_image(state, true);
+                }
                 return TRUE;
             case GDK_KEY_h: case GDK_KEY_H:
-                flip_image(state, true);
+                if (state->tool == TOOL_LAYER && !state->layer_crop_mode &&
+                    state->active_img_layer >= 0 && state->active_img_layer < state->img_layer_count) {
+                    if (app_state_flip_img_layer(state, state->active_img_layer, true)) {
+                        gtk_widget_queue_draw(ui->canvas);
+                        window_update_ui(state);
+                    }
+                } else {
+                    flip_image(state, true);
+                }
                 return TRUE;
             case GDK_KEY_v: case GDK_KEY_V:
-                flip_image(state, false);
+                if (state->tool == TOOL_LAYER && !state->layer_crop_mode &&
+                    state->active_img_layer >= 0 && state->active_img_layer < state->img_layer_count) {
+                    if (app_state_flip_img_layer(state, state->active_img_layer, false)) {
+                        gtk_widget_queue_draw(ui->canvas);
+                        window_update_ui(state);
+                    }
+                } else {
+                    flip_image(state, false);
+                }
                 return TRUE;
             case GDK_KEY_Return: case GDK_KEY_KP_Enter:
                 if (state->tool == TOOL_CROP) {
                     window_apply_crop(state);
+                    return TRUE;
+                }
+                if (state->tool == TOOL_LAYER && state->layer_crop_mode) {
+                    window_apply_layer_crop(state);
                     return TRUE;
                 }
                 break;
@@ -951,8 +1207,49 @@ static gboolean on_key_press(GtkWidget *widget, GdkEventKey *ev, gpointer user_d
                     text_bar_delete_active(state);
                     return TRUE;
                 }
+                if (state->tool == TOOL_LAYER && !state->layer_crop_mode &&
+                    state->active_img_layer >= 0) {
+                    layer_bar_delete_active(state);
+                    return TRUE;
+                }
+                break;
+            case GDK_KEY_Left:
+            case GDK_KEY_Right:
+            case GDK_KEY_Up:
+            case GDK_KEY_Down:
+                if (state->tool == TOOL_LAYER && !state->layer_crop_mode &&
+                    state->active_img_layer >= 0 && state->active_img_layer < state->img_layer_count &&
+                    state->img_layers[state->active_img_layer].visible) {
+                    GtkWidget *fw = gtk_window_get_focus(GTK_WINDOW(ui->window));
+                    bool ctrl_focused = fw && (
+                        GTK_IS_RANGE(fw) ||
+                        (ui->layer_combo && (fw == ui->layer_combo ||
+                                             gtk_widget_is_ancestor(fw, ui->layer_combo)))
+                    );
+                    if (ctrl_focused) {
+                        return FALSE;
+                    }
+                    double step = shift ? 10.0 : 1.0;
+                    double dx = (key == GDK_KEY_Left) ? -step : (key == GDK_KEY_Right ? step : 0.0);
+                    double dy = (key == GDK_KEY_Up) ? -step : (key == GDK_KEY_Down ? step : 0.0);
+                    app_state_checkpoint_edit(state, EDIT_LAYER_NUDGE);
+                    state->img_layers[state->active_img_layer].x += dx;
+                    state->img_layers[state->active_img_layer].y += dy;
+                    gtk_widget_queue_draw(ui->canvas);
+                    window_update_ui(state);
+                    return TRUE;
+                }
                 break;
             case GDK_KEY_Escape:
+                if (state->tool == TOOL_LAYER && state->layer_crop_mode) {
+                    state->layer_crop_mode = false;
+                    state->crop.active = false;
+                    state->crop.dragging = false;
+                    canvas_update_cursor(state, GDK_LEFT_PTR);
+                    layer_bar_sync_ui(state);
+                    gtk_widget_queue_draw(ui->canvas);
+                    return TRUE;
+                }
                 if (state->tool != TOOL_VIEW) {
                     window_set_tool(state, TOOL_VIEW);
                     return TRUE;
@@ -970,7 +1267,8 @@ static void release_space_pan(AppState *state) {
     state->space_down = false;
     if (!state->panning) {
         GdkCursorType cur = GDK_LEFT_PTR;
-        if (state->tool == TOOL_CROP || state->tool == TOOL_DRAW) cur = GDK_CROSSHAIR;
+        if (state->tool == TOOL_CROP || state->tool == TOOL_DRAW ||
+            (state->tool == TOOL_LAYER && state->layer_crop_mode)) cur = GDK_CROSSHAIR;
         else if (state->tool == TOOL_TEXT) cur = GDK_FLEUR;
         canvas_update_cursor(state, cur);
     }
@@ -1058,7 +1356,7 @@ static GtkWidget *create_header_bar(AppState *state) {
     ui->btn_copy = gtk_button_new_from_icon_name("edit-copy-symbolic", GTK_ICON_SIZE_BUTTON);
     GtkWidget *btn_paste = gtk_button_new_from_icon_name("edit-paste-symbolic", GTK_ICON_SIZE_BUTTON);
     gtk_widget_set_tooltip_text(ui->btn_copy, "Копировать в буфер (Ctrl+C)");
-    gtk_widget_set_tooltip_text(btn_paste, "Вставить из буфера (Ctrl+V)");
+    gtk_widget_set_tooltip_text(btn_paste, "Вставить из буфера как слой (Ctrl+V; новый холст — Ctrl+Shift+V)");
     gtk_box_pack_start(GTK_BOX(clip_box), ui->btn_copy, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(clip_box), btn_paste, FALSE, FALSE, 0);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(hb), clip_box);
@@ -1080,7 +1378,14 @@ static GtkWidget *create_header_bar(AppState *state) {
     g_signal_connect(ui->btn_copy, "clicked", G_CALLBACK(on_copy_clicked), state);
     g_signal_connect(btn_paste, "clicked", G_CALLBACK(on_paste_clicked), state);
 
-    /* Правая группа: Текст, Рисование, Цвет, Размер/Холст, Обрезка, Поворот/Отражение */
+    /* Правая группа: Слои, Текст, Рисование, Цвет, Размер/Холст, Обрезка, Поворот/Отражение */
+    ui->btn_layer = gtk_toggle_button_new();
+    gtk_button_set_image(GTK_BUTTON(ui->btn_layer),
+                         gtk_image_new_from_icon_name("insert-image-symbolic", GTK_ICON_SIZE_BUTTON));
+    gtk_widget_set_tooltip_text(ui->btn_layer, "Слои-изображения (L)");
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(hb), ui->btn_layer);
+    g_signal_connect(ui->btn_layer, "toggled", G_CALLBACK(on_layer_toggled), state);
+
     ui->btn_text = gtk_toggle_button_new();
     gtk_button_set_image(GTK_BUTTON(ui->btn_text),
                          gtk_image_new_from_icon_name("insert-text-symbolic", GTK_ICON_SIZE_BUTTON));
@@ -1210,6 +1515,7 @@ GtkWidget *window_create(GtkApplication *app, AppState *state) {
     gtk_box_pack_start(GTK_BOX(vbox), crop_bar_create(state), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), draw_bar_create(state), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), text_bar_create(state), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(vbox), layer_bar_create(state), FALSE, FALSE, 0);
 
     /* Холст в GtkOverlay + плавающая панель */
     ui->canvas = canvas_create(state);
@@ -1252,6 +1558,7 @@ GtkWidget *window_create(GtkApplication *app, AppState *state) {
 
     draw_bar_sync_ui(state);
     text_bar_sync_ui(state);
+    layer_bar_sync_ui(state);
     window_update_ui(state);
     gtk_widget_show_all(win);
     return win;

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=TinyPix
+GenericName=Редактор изображений
+GenericName[en]=Image Editor
+Comment=Лёгкий портативный редактор изображений
+Comment[en]=Lightweight portable image editor
+Exec=tinypix %f
+Icon=org.tinypix.editor
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;GTK;
+MimeType=image/png;image/jpeg;image/bmp;image/webp;image/gif;
+StartupNotify=true

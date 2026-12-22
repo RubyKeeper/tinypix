@@ -7,7 +7,8 @@
 #include "core/history.h"
 #include "core/image_ops.h"
 
-#define MAX_TEXT_LAYERS 32
+#define MAX_TEXT_LAYERS  32
+#define MAX_IMAGE_LAYERS 32
 
 /* Непрозрачная структура виджетов GTK (определена в src/ui/window_internal.h).
  * Ядро и тесты не зависят от конкретных виджетов интерфейса. */
@@ -17,7 +18,8 @@ typedef enum {
     TOOL_VIEW = 0,
     TOOL_CROP,
     TOOL_TEXT,
-    TOOL_DRAW
+    TOOL_DRAW,
+    TOOL_LAYER
 } ToolMode;
 
 typedef enum {
@@ -54,7 +56,9 @@ typedef enum {
     EDIT_NONE = 0,
     EDIT_TEXT,
     EDIT_FONT_FAMILY,
-    EDIT_FONT_SIZE
+    EDIT_FONT_SIZE,
+    EDIT_LAYER_OPACITY,
+    EDIT_LAYER_NUDGE
 } EditKind;
 
 typedef struct {
@@ -92,12 +96,23 @@ typedef struct {
 } TextLayer;
 
 typedef struct {
+    cairo_surface_t *surface;  /* неизменяемая поверхность слоя (copy-on-write, как state->image) */
+    double           x;        /* левый верхний угол на холсте, в пикселях */
+    double           y;
+    double           width;    /* отображаемый размер на холсте, в пикселях */
+    double           height;
+    double           opacity;  /* 0.0 .. 1.0 */
+    bool             visible;
+} ImageLayer;
+
+typedef struct {
     /* Данные изображения.
      * ВАЖНО: state->image неизменяемо. Операции создают новую поверхность и заменяют
      * указатель; история хранит ссылки на те же поверхности, поэтому рисовать прямо
      * в state->image нельзя — испортятся шаги Undo. */
     cairo_surface_t *image;
     cairo_surface_t *preview_image; /* временный предпросмотр (цветокоррекция) */
+    int              preview_layer_idx; /* -1 = предпросмотр фона, >= 0 = слой img_layers[idx] */
     char            *filepath;
     bool             modified;
     uint64_t         rev;
@@ -152,6 +167,21 @@ typedef struct {
     double    text_drag_off_y;
     bool      ui_updating;       /* Защита от цикла сигналов при смене слоя */
 
+    /* Слои-изображения (поверх фона, под текстовыми слоями) */
+    ImageLayer   img_layers[MAX_IMAGE_LAYERS];
+    int          img_layer_count;
+    int          active_img_layer; /* -1, если ничего не выбрано */
+    bool         layer_crop_mode;  /* true, когда включена обрезка активного слоя */
+    bool         layer_dragging;
+    bool         layer_drag_moved; /* шаг истории для текущего перетаскивания/ресайза уже записан */
+    CropDragMode layer_drag_mode;
+    double       layer_drag_start_x;
+    double       layer_drag_start_y;
+    double       layer_orig_x;
+    double       layer_orig_y;
+    double       layer_orig_w;
+    double       layer_orig_h;
+
     /* Виджеты GTK (NULL в headless-тестах) */
     WindowUi *ui;
 } AppState;
@@ -175,8 +205,23 @@ void             text_layer_render(cairo_t *cr, const TextLayer *l, bool show_pl
 void             text_layer_measure(const TextLayer *l, double *out_w, double *out_h);
 cairo_surface_t *app_state_flatten(const AppState *state);
 
+/* Слои-изображения. app_state_add_img_layer забирает владение surface только при успехе (>= 0). */
+int              app_state_add_img_layer(AppState *state, cairo_surface_t *surface);
+void             app_state_remove_img_layer(AppState *state, int idx);
+void             app_state_clear_img_layers(AppState *state);
+bool             app_state_move_img_layer(AppState *state, int idx, int delta);
+bool             app_state_crop_img_layer(AppState *state, int idx,
+                                          double crop_x, double crop_y,
+                                          double crop_w, double crop_h);
+bool             app_state_rotate_img_layer(AppState *state, int idx, bool clockwise);
+bool             app_state_flip_img_layer(AppState *state, int idx, bool horizontal);
+bool             app_state_merge_img_layer(AppState *state, int idx);
+void             image_layer_render(cairo_t *cr, const ImageLayer *l,
+                                    cairo_surface_t *override_surf, bool pixel_nearest);
+
 /* Пересчёт слоёв под операцию над изображением (вызывать после замены state->image).
- * Текст остаётся горизонтальным, на новое место переезжает центр его рамки. */
+ * Текст остаётся горизонтальным, на новое место переезжает центр его рамки;
+ * слои-изображения поворачиваются и отражаются вместе с холстом. */
 void             app_state_layers_crop(AppState *state, int x, int y);
 void             app_state_layers_scale(AppState *state, double sx, double sy);
 void             app_state_layers_rotate_90(AppState *state, bool clockwise, int old_w, int old_h);

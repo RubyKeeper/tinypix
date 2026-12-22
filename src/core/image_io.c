@@ -144,6 +144,11 @@ static bool save_webp(cairo_surface_t *surface, const char *filepath, int qualit
                     "Некорректное изображение для сохранения");
         return false;
     }
+    if (w > 16383 || h > 16383) {
+        g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_FAILED,
+                    "Формат WebP поддерживает изображения размером до 16383 × 16383 px");
+        return false;
+    }
 
     uint8_t *rgba = g_try_malloc((gsize)w * (gsize)h * 4);
     if (!rgba) {
@@ -195,6 +200,11 @@ bool image_io_save(cairo_surface_t *surface, const char *filepath, int quality, 
     if (!surface || !filepath) {
         return false;
     }
+    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_FAILED,
+                    "Некорректное изображение для сохранения");
+        return false;
+    }
 
     const char *format = image_io_save_format(filepath);
     if (!format) {
@@ -211,6 +221,11 @@ bool image_io_save(cairo_surface_t *surface, const char *filepath, int quality, 
 
     int w = cairo_image_surface_get_width(surface);
     int h = cairo_image_surface_get_height(surface);
+    if (w <= 0 || h <= 0) {
+        g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_FAILED,
+                    "Некорректное изображение для сохранения");
+        return false;
+    }
     bool is_jpeg = (strcmp(format, "jpeg") == 0);
 
     cairo_surface_t *export_surf = surface;
